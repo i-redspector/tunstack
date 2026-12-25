@@ -1,0 +1,20 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      # The kernel tests need root for /dev/net/tun.
+      - run: sudo "$(which go)" test -race ./...
+      - run: go test -run '^$' -fuzz FuzzConn -fuzztime 30s .
+      - run: go test -run '^$' -fuzz FuzzParse -fuzztime 15s ./wire
