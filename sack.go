@@ -44,7 +44,7 @@ func (s *scoreboard) reset(una uint32) {
 func (s *scoreboard) update(h *wire.TCP, una, sndMax uint32) bool {
 	before := s.bytes
 	dropped := 0
-	for len(s.blocks) > 0 && seqLT(s.blocks[0].Start, una) {
+	for len(s.blocks) > 0 && seqLEQ(s.blocks[0].Start, una) {
 		// The peer acknowledged into a block, so it has taken the whole block
 		// or (if it threw data away) wants the rest again.
 		dropped += int(s.blocks[0].End - s.blocks[0].Start)
