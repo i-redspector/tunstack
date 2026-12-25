@@ -33,12 +33,17 @@ var (
 // inNamespace runs the calling test again in a child process that has its own
 // network namespace, so that the interfaces don't touch the host. It returns
 // true in the child.
-func inNamespace(t *testing.T) bool {
+func inNamespace(t testing.TB) bool {
 	if os.Getenv(childEnv) != "" {
 		return true
 	}
-	t.Parallel()
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=60s")
+	args := []string{"-test.run=^" + t.Name() + "$", "-test.v", "-test.timeout=60s"}
+	if tt, ok := t.(*testing.T); ok {
+		tt.Parallel()
+	} else {
+		args = []string{"-test.run=^$", "-test.bench=^" + t.Name() + "$"}
+	}
+	cmd := exec.Command(os.Args[0], args...)
 	cmd.Env = append(os.Environ(), childEnv+"=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
 	if os.Getuid() != 0 {
@@ -61,7 +66,7 @@ func inNamespace(t *testing.T) bool {
 	return false
 }
 
-func openTun(t *testing.T) *tun.Device {
+func openTun(t testing.TB) *tun.Device {
 	t.Helper()
 	dev, err := tun.Open("tun%d", netip.PrefixFrom(kernelAddr, 24), 1500)
 	if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
@@ -73,7 +78,7 @@ func openTun(t *testing.T) *tun.Device {
 	return dev
 }
 
-func newStack(t *testing.T, link tunstack.Link) *tunstack.Stack {
+func newStack(t testing.TB, link tunstack.Link) *tunstack.Stack {
 	t.Helper()
 	s, err := tunstack.New(link, stackAddr)
 	if err != nil {
@@ -123,7 +128,7 @@ func swap(t *testing.T, a, b net.Conn, size int) {
 
 // pairs returns a connection that the kernel opened and one that the stack
 // opened, each with its other end.
-func pairs(t *testing.T, s *tunstack.Stack) (conns [2][2]net.Conn) {
+func pairs(t testing.TB, s *tunstack.Stack) (conns [2][2]net.Conn) {
 	t.Helper()
 	ours, err := s.ListenTCP(80)
 	if err != nil {
@@ -348,5 +353,27 @@ func TestKernelHTTP(t *testing.T) {
 			}
 		}
 		client.CloseIdleConnections()
+	}
+}
+
+// BenchmarkKernel measures one connection between the stack and the kernel.
+func BenchmarkKernel(b *testing.B) {
+	if !inNamespace(b) {
+		return
+	}
+	s := newStack(b, openTun(b))
+	buf := make([]byte, 64<<10)
+	for i, name := range []string{"receive", "send"} {
+		b.Run(name, func(b *testing.B) {
+			c := pairs(b, s)[i]
+			go io.Copy(io.Discard, c[1])
+			b.SetBytes(int64(len(buf)))
+			for b.Loop() {
+				if _, err := c[0].Write(buf); err != nil {
+					b.Fatal(err)
+				}
+			}
+			c[0].Close()
+		})
 	}
 }
