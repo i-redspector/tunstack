@@ -20,6 +20,9 @@ func (c *Conn) transmit(seq uint32, flags wire.Flags, n int) {
 	if flags&wire.SYN != 0 {
 		h.MSS = uint16(c.s.mtu - wire.IPv4HeaderLen - wire.TCPHeaderLen)
 		h.HasWScale, h.WndScale = c.useScale, rcvScale
+		h.SackOK = c.useSack
+	} else if c.useSack && n == 0 && flags&wire.ACK != 0 {
+		h.NumSacks = copy(h.Sacks[:], c.sacks)
 	}
 	if flags&wire.ACK != 0 {
 		h.Ack = c.rcvNxt
@@ -132,6 +135,10 @@ func (c *Conn) output() {
 	if c.sndNxt == c.sndMax && c.sndNxt == c.sndUna && c.sndBuf.n > 0 && time.Since(c.lastSend) > c.rtt.rto {
 		c.cc.restart()
 	}
+	if c.ackNow && len(c.held.segs) > 0 {
+		// The peer takes this as a hint of loss only if it comes without data.
+		c.sendAck()
+	}
 	for c.sendNext() {
 	}
 	if c.ackNow {
@@ -168,22 +175,48 @@ func (c *Conn) sendEnd() uint32 {
 	return end
 }
 
-// sendNext sends one segment from sndNxt on, if there is one to send.
+// inFlight is how much we think is on its way to the peer.
+func (c *Conn) inFlight() int {
+	if c.useSack {
+		return c.board.pipe(c.sndUna, c.sndNxt, c.cc.recovering)
+	}
+	return int(c.sndNxt - c.sndUna)
+}
+
+// sendNext sends one segment, if there is one to send: a lost one first, then
+// from sndNxt on.
 func (c *Conn) sendNext() bool {
+	room := c.cc.window() - c.inFlight()
+	if c.useSack && c.cc.recovering && room >= c.mss {
+		idle := c.sndNxt == c.sendEnd() || c.sndNxt-c.sndUna >= c.sndWnd
+		if seq, n := c.board.next(c.sndUna, idle); n > 0 {
+			c.board.highRxt = seq + uint32(n)
+			c.resend(seq, n)
+			return true
+		}
+	}
+
+	if c.useSack && c.sndNxt != c.sndMax {
+		// We are going over old data after a timeout.
+		c.sndNxt, _ = c.board.skip(c.sndNxt, 0)
+	}
 	avail := int(int32(c.sndBufSeq + uint32(c.sndBuf.n) - c.sndNxt))
 	if avail < 0 || avail == 0 && !c.finQueued {
 		return false
 	}
-	inFlight := int(c.sndNxt - c.sndUna)
-	peerRoom := int(c.sndWnd) - inFlight
-	n := min(avail, c.mss, peerRoom, c.cc.window()-inFlight)
+	sent := int(c.sndNxt - c.sndUna)
+	peerRoom := int(c.sndWnd) - sent
+	n := min(avail, c.mss, peerRoom, room)
+	if c.useSack && c.sndNxt != c.sndMax {
+		_, n = c.board.skip(c.sndNxt, n)
+	}
 	if avail > 0 {
 		if n <= 0 {
 			return false
 		}
 		// Don't send a small segment only because the window is nearly full
 		// (RFC 9293 section 3.8.6.2.1).
-		if n < c.mss && n < avail && n < int(c.sndMaxWnd/2) && inFlight > 0 {
+		if n < c.mss && n < avail && n < int(c.sndMaxWnd/2) && sent > 0 {
 			return false
 		}
 	} else if peerRoom <= 0 {
@@ -224,17 +257,21 @@ func (c *Conn) sendNext() bool {
 
 // resendFirst sends the oldest unacknowledged segment again.
 func (c *Conn) resendFirst() {
+	n := min(c.mss, int(c.sndMax-c.sndUna))
+	c.board.highRxt = c.sndUna + uint32(n)
+	c.resend(c.sndUna, n)
+}
+
+// resend sends n numbers from seq on again. The last one may be our FIN.
+func (c *Conn) resend(seq uint32, n int) {
 	c.timing = false // Karn: the next ACK could be for either copy
-	n := min(c.sndBuf.n, c.mss, int(c.sndMax-c.sndUna))
 	flags := wire.ACK
-	if c.finQueued && n == c.sndBuf.n && int(c.sndMax-c.sndUna) > n {
+	if left := int(c.sndBufSeq + uint32(c.sndBuf.n) - seq); n > left {
+		n = left
 		flags |= wire.FIN
 	}
-	if n == 0 && flags&wire.FIN == 0 {
-		return
-	}
 	c.resent++
-	c.transmit(c.sndUna, flags, n)
+	c.transmit(seq, flags, n)
 }
 
 func (c *Conn) onDelayedAck() {
@@ -267,6 +304,9 @@ func (c *Conn) onRetransmit() {
 	c.rtt.rto = backoff(c.rtt.rto, 1)
 	c.timing = false
 	c.sndNxt = c.sndUna
+	// The peer may have thrown away what it reported (RFC 2018 section 8). If
+	// not, its next ACK reports it again.
+	c.board.reset(c.sndUna)
 	c.output()
 }
 

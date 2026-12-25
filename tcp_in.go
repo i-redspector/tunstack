@@ -1,6 +1,7 @@
 package tunstack
 
 import (
+	"slices"
 	"syscall"
 	"time"
 
@@ -76,6 +77,7 @@ func (c *Conn) takeSyn(h *wire.TCP) {
 	if h.HasWScale {
 		c.sndShift, c.rcvShift = h.WndScale, rcvScale
 	}
+	c.useSack = c.useSack && h.SackOK
 	c.sndWnd = uint32(h.Window) // never scaled in a SYN
 	c.sndMaxWnd = c.sndWnd
 	c.sndWl1, c.sndWl2 = h.Seq, h.Ack
@@ -88,7 +90,9 @@ func (c *Conn) establish(h *wire.TCP) {
 	c.sndNxt = c.sndUna
 	c.rexmt.stop()
 	c.retries = 0
-	c.cc.init(c.mss, c.sndUna, c.synResent)
+	c.cc.init(c.mss, c.sndUna, c.synResent, c.useSack)
+	c.board.mss = c.mss
+	c.board.reset(c.sndUna)
 	if c.synResent {
 		c.rtt.rto = synLostRTO
 	} else {
@@ -210,11 +214,15 @@ func (c *Conn) processAck(h *wire.TCP, dataLen int) bool {
 		c.sendChallenge()
 		return false
 	}
+	// With SACK, an ACK that reports new data is a duplicate even if it brings
+	// data or a new window.
+	inFlight := c.inFlight()
+	news := c.useSack && c.board.update(h, maxSeq(ack, c.sndUna), c.sndMax)
 	switch {
 	case seqLT(c.sndUna, ack):
-		c.newAck(ack)
-	case ack == c.sndUna && c.sndNxt != c.sndUna && segmentLen(h, dataLen) == 0 &&
-		uint32(h.Window)<<c.sndShift == c.sndWnd:
+		c.newAck(ack, inFlight)
+	case ack == c.sndUna && c.sndNxt != c.sndUna && (news || segmentLen(h, dataLen) == 0 &&
+		uint32(h.Window)<<c.sndShift == c.sndWnd):
 		c.dupAck()
 	}
 	if c.state == Closed {
@@ -227,9 +235,8 @@ func (c *Conn) processAck(h *wire.TCP, dataLen int) bool {
 	return true
 }
 
-func (c *Conn) newAck(ack uint32) {
+func (c *Conn) newAck(ack uint32, inFlight int) {
 	acked := ack - c.sndUna
-	inFlight := c.sndNxt - c.sndUna
 	n := min(int(acked), c.sndBuf.n)
 	c.sndBuf.discard(n)
 	c.sndBufSeq += uint32(n)
@@ -243,7 +250,10 @@ func (c *Conn) newAck(ack uint32) {
 		c.timing = false
 		c.rtt.sample(time.Since(c.timedAt))
 	}
-	if c.cc.onAck(ack, int(acked), int(inFlight), int(c.sndNxt-ack)) {
+	resend := c.cc.onAck(ack, int(acked), inFlight, c.inFlight())
+	// With SACK, the scoreboard knows what to send again. Only when the end of
+	// the window got lost there is nothing above it that would tell.
+	if resend && (!c.useSack || len(c.board.blocks) == 0 && c.board.highRxt == ack) {
 		c.resendFirst()
 	}
 	if sndBufSize-c.sndBuf.n >= sndBufSize/4 {
@@ -266,7 +276,8 @@ func (c *Conn) newAck(ack uint32) {
 }
 
 func (c *Conn) dupAck() {
-	if c.cc.onDupAck(c.sndUna, c.sndMax) {
+	lost := c.useSack && c.board.firstLost(c.sndUna)
+	if c.cc.onDupAck(c.sndUna, c.sndMax, lost) {
 		c.resendFirst()
 	}
 }
@@ -295,7 +306,9 @@ func (c *Conn) receive(seq uint32, data []byte, fin bool) {
 		// An ACK at once lets the sender notice the gap (RFC 5681 section 4.2).
 		c.ackNow = true
 		if len(data) > 0 {
-			c.held.insert(seq, data, c.rcvNxt, rcvBufSize)
+			if c.held.insert(seq, data, c.rcvNxt, rcvBufSize) {
+				c.sacks = addBlock(c.sacks, wire.SackBlock{Start: seq, End: seq + uint32(len(data))})
+			}
 		}
 		return
 	}
@@ -308,6 +321,7 @@ func (c *Conn) receive(seq uint32, data []byte, fin bool) {
 		c.unacked += len(data)
 		data = c.held.pop(c.rcvNxt)
 	}
+	c.sacks = slices.DeleteFunc(c.sacks, func(b wire.SackBlock) bool { return seqLEQ(b.End, c.rcvNxt) })
 	c.readable.Broadcast()
 	if c.finSeen && c.rcvNxt == c.finSeq {
 		c.rcvNxt++
@@ -365,6 +379,8 @@ func (c *Conn) lowerMTU(mtu int) {
 	}
 	c.mss = mss
 	c.cc.mss = mss
+	c.board.mss = mss
+	c.board.reset(c.sndUna)
 	c.sndNxt = c.sndUna
 	c.timing = false
 	c.output()

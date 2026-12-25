@@ -3,9 +3,11 @@ package tunstack
 import "math"
 
 // congestion is NewReno: slow start and congestion avoidance from RFC 5681,
-// fast recovery from RFC 6582, limited transmit from RFC 3042. Sizes are in
-// bytes.
+// fast recovery from RFC 6582, limited transmit from RFC 3042. With SACK the
+// scoreboard decides what is lost, and cwnd is not inflated by duplicate ACKs
+// (RFC 6675). Sizes are in bytes.
 type congestion struct {
+	sack       bool
 	mss        int
 	cwnd       int
 	ssthresh   int
@@ -15,8 +17,8 @@ type congestion struct {
 	recover    uint32 // sndMax when the last loss was noticed
 }
 
-func (cc *congestion) init(mss int, seq uint32, synLost bool) {
-	*cc = congestion{mss: mss, ssthresh: math.MaxInt32, recover: seq}
+func (cc *congestion) init(mss int, seq uint32, synLost, sack bool) {
+	*cc = congestion{sack: sack, mss: mss, ssthresh: math.MaxInt32, recover: seq}
 	if synLost {
 		cc.cwnd = mss
 	} else {
@@ -31,9 +33,10 @@ func (cc *congestion) initialWindow() int {
 
 // window is how much may be in flight.
 func (cc *congestion) window() int {
-	if !cc.recovering {
+	if !cc.recovering && !cc.sack {
 		// The first two duplicate ACKs each let one new segment out, so that
-		// small windows still produce a third.
+		// small windows still produce a third. With SACK this happens by
+		// itself, as reported data is not in flight any more.
 		return cc.cwnd + min(cc.dupAcks, 2)*cc.mss
 	}
 	return cc.cwnd
@@ -45,20 +48,24 @@ func (cc *congestion) restart() {
 	cc.cwnd = min(cc.cwnd, cc.initialWindow())
 }
 
-// onAck handles an ACK for new data. It returns true if the first segment
-// after ack is lost too.
-func (cc *congestion) onAck(ack uint32, acked, before, inFlight int) (resend bool) {
+// onAck handles an ACK for new data. before and after are the bytes in flight
+// around it. It returns true if the segment that starts at ack is lost too.
+func (cc *congestion) onAck(ack uint32, acked, before, after int) (resend bool) {
 	if cc.recovering {
 		if seqLT(ack, cc.recover) {
-			cc.cwnd = max(cc.cwnd-acked, cc.mss)
-			if acked >= cc.mss {
-				cc.cwnd += cc.mss
+			if !cc.sack {
+				cc.cwnd = max(cc.cwnd-acked, cc.mss)
+				if acked >= cc.mss {
+					cc.cwnd += cc.mss
+				}
 			}
 			return true
 		}
 		cc.recovering = false
 		cc.dupAcks = 0
-		cc.cwnd = min(cc.ssthresh, max(inFlight, cc.mss)+cc.mss)
+		if !cc.sack {
+			cc.cwnd = min(cc.ssthresh, max(after, cc.mss)+cc.mss)
+		}
 		return false
 	}
 	cc.dupAcks = 0
@@ -77,19 +84,25 @@ func (cc *congestion) onAck(ack uint32, acked, before, inFlight int) (resend boo
 	return false
 }
 
-// onDupAck returns true on the third duplicate.
-func (cc *congestion) onDupAck(una, sndMax uint32) (resend bool) {
+// onDupAck returns true if the first segment in flight has to be sent again:
+// on the third duplicate, or if the scoreboard says that it is lost.
+func (cc *congestion) onDupAck(una, sndMax uint32, lost bool) (resend bool) {
 	cc.dupAcks++
 	if cc.recovering {
-		cc.cwnd += cc.mss // a segment has left the network
+		if !cc.sack {
+			cc.cwnd += cc.mss // a segment has left the network
+		}
 		return false
 	}
 	// ACKs below recover are echoes of an earlier loss.
-	if cc.dupAcks != 3 || seqLT(una, cc.recover) {
+	if cc.dupAcks != 3 && !lost || seqLT(una, cc.recover) {
 		return false
 	}
 	cc.ssthresh = max(int(sndMax-una)/2, 2*cc.mss)
-	cc.cwnd = cc.ssthresh + 3*cc.mss
+	cc.cwnd = cc.ssthresh
+	if !cc.sack {
+		cc.cwnd += 3 * cc.mss
+	}
 	cc.recovering = true
 	cc.recover = sndMax
 	cc.acked = 0

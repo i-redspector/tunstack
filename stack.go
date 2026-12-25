@@ -46,6 +46,7 @@ type Stack struct {
 
 	reasm    reassembler
 	icmpRate limiter
+	noSack   bool // for tests
 
 	// mu guards the tables below. It may be taken with a Conn's lock held,
 	// never the other way round.

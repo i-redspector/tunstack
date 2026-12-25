@@ -97,7 +97,8 @@ func TestTCPRoundTrip(t *testing.T) {
 	for _, in := range []TCP{
 		{SrcPort: 1, DstPort: 2, Seq: 0xfffffff0, Ack: 9, Flags: ACK | PSH, Window: 500},
 		{SrcPort: 1, DstPort: 2, Seq: 5, Flags: SYN, Window: 65535, MSS: 1460},
-		{SrcPort: 1, DstPort: 2, Seq: 5, Flags: SYN | ACK, MSS: 1460, HasWScale: true, WndScale: 7},
+		{SrcPort: 1, DstPort: 2, Seq: 5, Flags: SYN | ACK, MSS: 1460, HasWScale: true, WndScale: 7, SackOK: true},
+		{SrcPort: 1, DstPort: 2, Flags: ACK, Sacks: [4]SackBlock{{5, 9}, {20, 30}, {1, 2}}, NumSacks: 3},
 	} {
 		seg := make([]byte, in.Len(), 100)
 		seg = append(seg, "data"...)
@@ -121,7 +122,7 @@ func TestTCPLinuxOptions(t *testing.T) {
 	o, _ := hex.DecodeString("020405b40402080a0102030400000000" + "01030307")
 	var h TCP
 	h.parseOptions(o)
-	if h.MSS != 1460 || !h.HasWScale || h.WndScale != 7 {
+	if h.MSS != 1460 || !h.HasWScale || h.WndScale != 7 || !h.SackOK {
 		t.Errorf("got %+v", h)
 	}
 }

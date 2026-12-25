@@ -90,14 +90,18 @@ type Conn struct {
 	rcvAdv    uint32
 	rcvShift  uint8
 	useScale  bool // we may send the window scale option
+	useSack   bool // we may send SACK options, and expect them
 	rcvBuf    ring
 	held      outOfOrder
+	sacks     []wire.SackBlock // what held has, newest first
 	finSeq    uint32
 	finSeen   bool // a FIN is somewhere ahead, at finSeq
 	rcvFin    bool // everything up to the FIN has arrived
 	unacked   int
 	ackNow    bool
 	challenge limiter
+
+	board scoreboard
 
 	cc  congestion
 	rtt rttEstimator
@@ -131,6 +135,7 @@ func (s *Stack) newConn(id connID) *Conn {
 		mss:       s.mtu - wire.IPv4HeaderLen - wire.TCPHeaderLen,
 		dontFrag:  true,
 		useScale:  true,
+		useSack:   !s.noSack,
 		challenge: limiter{rate: 5, burst: 5},
 		rtt:       rttEstimator{rto: initialRTO},
 		pkt:       make([]byte, s.mtu),

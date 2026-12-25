@@ -35,10 +35,20 @@ type TCP struct {
 	Flags            Flags
 	Window           uint16
 
-	// Options, only used on segments with SYN set.
+	// Options that belong on segments with SYN set.
 	MSS       uint16 // 0 if absent
 	WndScale  uint8
 	HasWScale bool
+	SackOK    bool
+
+	Sacks    [4]SackBlock
+	NumSacks int
+}
+
+// SackBlock is a range of sequence numbers that has been received (RFC 2018).
+// End is the number after the last byte.
+type SackBlock struct {
+	Start, End uint32
 }
 
 const (
@@ -46,6 +56,8 @@ const (
 	optNop    = 1
 	optMSS    = 2
 	optWScale = 3
+	optSackOK = 4
+	optSack   = 5
 )
 
 func ParseTCP(src, dst netip.Addr, b []byte) (TCP, []byte, error) {
@@ -94,6 +106,16 @@ func (h *TCP) parseOptions(o []byte) {
 		case o[0] == optWScale && len(body) == 1:
 			h.HasWScale = true
 			h.WndScale = min(body[0], 14) // RFC 7323 section 2.3
+		case o[0] == optSackOK && len(body) == 0:
+			h.SackOK = true
+		case o[0] == optSack && len(body)%8 == 0:
+			h.NumSacks = min(len(body)/8, len(h.Sacks))
+			for i := range h.NumSacks {
+				h.Sacks[i] = SackBlock{
+					Start: binary.BigEndian.Uint32(body[8*i:]),
+					End:   binary.BigEndian.Uint32(body[8*i+4:]),
+				}
+			}
 		}
 		o = o[o[1]:]
 	}
@@ -107,6 +129,12 @@ func (h *TCP) Len() int {
 	}
 	if h.HasWScale {
 		n += 4
+	}
+	if h.SackOK {
+		n += 4
+	}
+	if h.NumSacks > 0 {
+		n += 4 + 8*h.NumSacks
 	}
 	return n
 }
@@ -131,6 +159,18 @@ func (h *TCP) Put(seg []byte, src, dst netip.Addr) {
 	}
 	if h.HasWScale {
 		o[0], o[1], o[2], o[3] = optNop, optWScale, 3, h.WndScale
+		o = o[4:]
+	}
+	if h.SackOK {
+		o[0], o[1], o[2], o[3] = optNop, optNop, optSackOK, 2
+		o = o[4:]
+	}
+	if h.NumSacks > 0 {
+		o[0], o[1], o[2], o[3] = optNop, optNop, optSack, uint8(2+8*h.NumSacks)
+		for i, b := range h.Sacks[:h.NumSacks] {
+			binary.BigEndian.PutUint32(o[4+8*i:], b.Start)
+			binary.BigEndian.PutUint32(o[8+8*i:], b.End)
+		}
 	}
 	binary.BigEndian.PutUint16(seg[16:], transportChecksum(src, dst, ProtoTCP, seg))
 }

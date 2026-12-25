@@ -81,10 +81,11 @@ func TestTransfer(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			for seed := range uint64(5) {
+			for seed := range uint64(6) {
 				synctest.Test(t, func(t *testing.T) {
 					cfg.Seed = seed
 					a, b := twoStacks(t, cfg)
+					a.noSack = seed%2 == 1
 					ca, cb := connect(t, a, b)
 					transfer(t, ca, cb, randomBytes(500_000))
 					time.Sleep(3 * time.Minute)
@@ -95,6 +96,37 @@ func TestTransfer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// One flow over a 20 Mbit/s bottleneck should fill most of it. The queue holds
+// a round trip's worth of data, so slow start runs into heavy loss.
+func TestThroughput(t *testing.T) {
+	t.Run("sack", func(t *testing.T) { testThroughput(t, false, 0.8) })
+	t.Run("no sack", func(t *testing.T) { testThroughput(t, true, 0.5) })
+}
+
+func testThroughput(t *testing.T, noSack bool, want float64) {
+	synctest.Test(t, func(t *testing.T) {
+		const rate = 20_000_000
+		a, b := twoStacks(t, netsim.Config{Delay: 20 * time.Millisecond, Rate: rate, Queue: 40 * time.Millisecond})
+		a.noSack = noSack
+		ca, cb := connect(t, a, b)
+		data := randomBytes(20 << 20)
+		start := time.Now()
+		go func() {
+			ca.Write(data)
+			ca.Close()
+		}()
+		n, err := io.Copy(io.Discard, cb)
+		if err != nil || int(n) != len(data) {
+			t.Fatalf("got %d bytes, %v", n, err)
+		}
+		used := float64(n) * 8 / time.Since(start).Seconds() / rate
+		t.Logf("used %.0f%% of the link", 100*used)
+		if used < want {
+			t.Errorf("used only %.0f%% of the link", 100*used)
+		}
+	})
 }
 
 func TestDialRefused(t *testing.T) {

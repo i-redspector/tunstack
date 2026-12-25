@@ -7,6 +7,13 @@ import "slices"
 func seqLT(a, b uint32) bool  { return int32(a-b) < 0 }
 func seqLEQ(a, b uint32) bool { return int32(a-b) <= 0 }
 
+func maxSeq(a, b uint32) uint32 {
+	if seqLT(a, b) {
+		return b
+	}
+	return a
+}
+
 // ring is a byte queue that grows when needed. Whoever writes to it keeps
 // it within bounds.
 type ring struct {
@@ -75,23 +82,25 @@ type outOfOrder struct {
 }
 
 // insert keeps a copy of data unless it is there already. next is the
-// sequence number at the start of the gap.
-func (o *outOfOrder) insert(seq uint32, data []byte, next uint32, limit int) {
+// sequence number at the start of the gap. It returns false if there was no
+// room.
+func (o *outOfOrder) insert(seq uint32, data []byte, next uint32, limit int) bool {
 	i, found := slices.BinarySearchFunc(o.segs, seq-next, func(s heldSegment, off uint32) int {
 		return int(s.seq-next) - int(off)
 	})
 	if found {
 		if len(o.segs[i].data) >= len(data) {
-			return
+			return true
 		}
 		o.bytes -= len(o.segs[i].data)
 		o.segs = slices.Delete(o.segs, i, i+1)
 	}
 	if o.bytes+len(data) > limit || len(o.segs) == maxHeldSegments {
-		return // the peer will send it again
+		return false // the peer will send it again
 	}
 	o.segs = slices.Insert(o.segs, i, heldSegment{seq, slices.Clone(data)})
 	o.bytes += len(data)
+	return true
 }
 
 // pop returns the bytes that follow next, or nil if there is still a gap.
