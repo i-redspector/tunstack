@@ -30,6 +30,7 @@ type Link interface {
 
 const (
 	defaultTTL     = 64
+	minMTU         = 100
 	ephemeralFirst = 49152
 	ephemeralCount = 65536 - ephemeralFirst
 )
@@ -65,8 +66,8 @@ func New(link Link, addr netip.Addr) (*Stack, error) {
 	if !addr.Is4() {
 		return nil, fmt.Errorf("tunstack: %v is not an IPv4 address", addr)
 	}
-	// 68 bytes is the smallest MTU that RFC 791 allows.
-	if link.MTU() < 68 || link.MTU() > 65535 {
+	// An ACK with four SACK blocks has to fit.
+	if link.MTU() < minMTU || link.MTU() > 65535 {
 		return nil, fmt.Errorf("tunstack: bad MTU %d", link.MTU())
 	}
 	s := &Stack{

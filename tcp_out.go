@@ -35,10 +35,6 @@ func (c *Conn) transmit(seq uint32, flags wire.Flags, n int) {
 	}
 
 	hlen := wire.IPv4HeaderLen + h.Len()
-	if hlen+n > len(c.pkt) {
-		// Only when the MTU is tiny or the peer's MSS is below minMSS.
-		c.pkt = make([]byte, hlen+n)
-	}
 	pkt := c.pkt[:hlen+n]
 	if n > 0 {
 		c.sndBuf.peek(pkt[hlen:], int(seq-c.sndBufSeq))

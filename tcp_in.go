@@ -72,7 +72,7 @@ func (c *Conn) takeSyn(h *wire.TCP) {
 	if peer == 0 {
 		peer = defaultMSS
 	}
-	c.mss = max(min(peer, c.mss), minMSS)
+	c.mss = min(max(peer, minMSS), c.mss)
 	c.useScale = h.HasWScale
 	if h.HasWScale {
 		c.sndShift, c.rcvShift = h.WndScale, rcvScale

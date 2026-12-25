@@ -167,12 +167,12 @@ func (s *Stack) DialTCP(ctx context.Context, remote netip.AddrPort) (*Conn, erro
 		return fail(err)
 	}
 	c := s.newConn(connID{port, remote})
+	c.state = SynSent
 	s.conns[c.id] = c
 	s.mu.Unlock()
 
 	c.mu.Lock()
-	if c.state == Closed && c.err == nil {
-		c.state = SynSent
+	if c.state == SynSent { // unless the stack was closed just now
 		c.sendSyn()
 	}
 	c.mu.Unlock()
